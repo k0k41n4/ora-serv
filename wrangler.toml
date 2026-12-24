@@ -1,7 +1,0 @@
-name = "ora-serv"
-main = "src/index.ts"
-compatibility_date = "2026-12-01"
-
-[[kv_namespaces]]
-binding = "ORACLE_KV"
-id = "ISI_DENGAN_KV_NAMESPACE_ID_LU"
