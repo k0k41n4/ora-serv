@@ -5,6 +5,7 @@ import tarotData from "./data/tarot-images.json";
 type Bindings = {
   ORACLE_KV: KVNamespace;
   GEMINI_API_KEY: string;
+  GEMINI_MODEL?: string;
   FINTAR_API_KEY?: string;
   FINTAR_API_KEY_TEST?: string;
   FINTAR_WEBHOOK_SECRET?: string;
@@ -122,6 +123,7 @@ app.get("/", (c) =>
     status: "ok",
     service: "ora-serv",
     totalCards: (tarotData as { cards: RawCard[] }).cards.length,
+    geminiModel: c.env.GEMINI_MODEL || "gemini-3.1-flash-lite",
     fintarMode: c.env.FINTAR_API_KEY
       ? "live"
       : c.env.FINTAR_API_KEY_TEST
@@ -196,7 +198,6 @@ app.post("/api/payment/generate-qris", async (c) => {
     expires_at?: string;
   };
 
-  // Simpan order ke KV (key pakai orderId / external_id)
   const orderRecord = {
     orderId,
     paymentRequestId: fintarData.id,
@@ -246,7 +247,6 @@ app.post("/api/payment/webhook", async (c) => {
     };
   };
 
-  // Deduplikasi sederhana pakai event id
   const eventKey = `evt:${event.id}`;
   if (await c.env.ORACLE_KV.get(eventKey)) {
     return c.json({ ok: true, deduplicated: true });
@@ -281,7 +281,6 @@ app.get("/api/payment/status/:id", async (c) => {
     return c.json({ status: "PAID" });
   }
 
-  // Fallback check langsung ke GET /v1/transactions/:id kalau webhook telat
   const apiKey = getFintarApiKey(c.env);
   if (order.paymentRequestId && apiKey) {
     const checkRes = await fetch(
@@ -308,6 +307,10 @@ app.get("/api/payment/status/:id", async (c) => {
 
 // 7. Generate Reading via Gemini API
 app.post("/api/reading/generate", async (c) => {
+  if (!c.env.GEMINI_API_KEY) {
+    return c.json({ error: "GEMINI_API_KEY belum diset di environment" }, 500);
+  }
+
   const { cards, question, historyId, orderId } = await c.req.json<{
     cards?: DrawnCard[];
     question?: string;
@@ -330,7 +333,8 @@ app.post("/api/reading/generate", async (c) => {
     return c.json({ html: order.readingHtml });
   }
 
-  const finalCards: DrawnCard[] = cards && cards.length === 3 ? cards : order.cards;
+  const finalCards: DrawnCard[] =
+    cards && cards.length === 3 ? cards : order.cards;
   const finalQuestion = (
     question ||
     order.question ||
@@ -360,11 +364,15 @@ Struktur:
 <hr>
 4. <h3>✦ Pesan & Langkah Nyata</h3> lalu 1 paragraf kesimpulan tajam dan praktis.`;
 
-  const geminiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-lite:generateContent?key=${c.env.GEMINI_API_KEY}`;
+  const model = c.env.GEMINI_MODEL || "gemini-3.1-flash-lite";
+  const geminiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
 
   const geminiRes = await fetch(geminiUrl, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: {
+      "Content-Type": "application/json",
+      "x-goog-api-key": c.env.GEMINI_API_KEY,
+    },
     body: JSON.stringify({
       contents: [{ parts: [{ text: prompt }] }],
       generationConfig: { temperature: 0.8, maxOutputTokens: 900 },
