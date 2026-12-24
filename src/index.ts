@@ -1,9 +1,419 @@
-import { Hono } from 'hono'
+import { Hono } from "hono";
+import { cors } from "hono/cors";
+import tarotData from "./data/tarot-images.json";
 
-const app = new Hono()
+type Bindings = {
+  ORACLE_KV: KVNamespace;
+  GEMINI_API_KEY: string;
+  FINTAR_API_KEY?: string;
+  FINTAR_API_KEY_TEST?: string;
+  FINTAR_WEBHOOK_SECRET?: string;
+  FINTAR_WEBHOOK_SECRET_TEST?: string;
+  OWNER_PIN: string;
+};
 
-app.get('/', (c) => {
-  return c.text('Hello Hono!')
-})
+interface RawCard {
+  name: string;
+  number: string;
+  arcana: string;
+  suit: string;
+  img: string;
+  fortune_telling?: string[];
+  keywords?: string[];
+  meanings?: { light?: string[]; shadow?: string[] };
+}
 
-export default app
+interface DrawnCard {
+  name: string;
+  number: string;
+  arcana: string;
+  suit: string;
+  img: string;
+  imgWebp: string;
+  isReversed: boolean;
+  keywords: string[];
+  meaningHint: string[];
+  fortuneTelling: string[];
+}
+
+const app = new Hono<{ Bindings: Bindings }>();
+
+// Helper fallback: pakai key live dulu, kalau kosong otomatis pakai key test (sandbox)
+const getFintarApiKey = (env: Bindings) =>
+  env.FINTAR_API_KEY || env.FINTAR_API_KEY_TEST || "";
+
+const getFintarWebhookSecret = (env: Bindings) =>
+  env.FINTAR_WEBHOOK_SECRET || env.FINTAR_WEBHOOK_SECRET_TEST || "";
+
+app.use(
+  "*",
+  cors({
+    origin: ["https://oracle.sorelabs.com", "http://localhost:4321"],
+    allowMethods: ["GET", "POST", "OPTIONS"],
+    allowHeaders: ["Content-Type", "Authorization"],
+  })
+);
+
+function drawRandomCards(count = 3): DrawnCard[] {
+  const deck = (tarotData as { cards: RawCard[] }).cards;
+  const pool = [...deck];
+
+  for (let i = pool.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [pool[i], pool[j]] = [pool[j], pool[i]];
+  }
+
+  return pool.slice(0, count).map((card) => {
+    const isReversed = Math.random() < 0.3;
+    return {
+      name: card.name,
+      number: card.number,
+      arcana: card.arcana,
+      suit: card.suit,
+      img: card.img,
+      imgWebp: card.img.replace(/\.(jpg|jpeg|png)$/i, ".webp"),
+      isReversed,
+      keywords: card.keywords ?? [],
+      meaningHint: isReversed
+        ? (card.meanings?.shadow ?? [])
+        : (card.meanings?.light ?? []),
+      fortuneTelling: card.fortune_telling ?? [],
+    };
+  });
+}
+
+// Verifikasi Fintar-Signature-V1 pakai Web Crypto API (native Cloudflare Workers)
+async function verifyFintarSignatureV1(
+  rawBody: string,
+  header: string | undefined,
+  secret: string,
+  toleranceSeconds = 300
+): Promise<boolean> {
+  if (!header || !secret) return false;
+
+  const parts = header.split(",");
+  const tPart = parts.find((p) => p.startsWith("t="));
+  const v1Parts = parts.filter((p) => p.startsWith("v1=")).map((p) => p.slice(3));
+  if (!tPart || v1Parts.length === 0) return false;
+
+  const t = Number(tPart.slice(2));
+  if (!Number.isFinite(t)) return false;
+  if (Math.abs(Date.now() / 1000 - t) > toleranceSeconds) return false;
+
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey(
+    "raw",
+    enc.encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"]
+  );
+  const sigBuf = await crypto.subtle.sign("HMAC", key, enc.encode(`${t}.${rawBody}`));
+  const expectedHex = [...new Uint8Array(sigBuf)]
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+
+  return v1Parts.some((sig) => sig.toLowerCase() === expectedHex);
+}
+
+// 1. Health check
+app.get("/", (c) =>
+  c.json({
+    status: "ok",
+    service: "ora-serv",
+    totalCards: (tarotData as { cards: RawCard[] }).cards.length,
+    fintarMode: c.env.FINTAR_API_KEY
+      ? "live"
+      : c.env.FINTAR_API_KEY_TEST
+        ? "test"
+        : "unconfigured",
+  })
+);
+
+// 2. Acak 3 kartu
+app.get("/reading/cards", (c) => c.json(drawRandomCards(3)));
+
+// 3. Acak 1 kartu gratis (/daily)
+app.get("/reading/daily", (c) => {
+  const [card] = drawRandomCards(1);
+  return c.json(card);
+});
+
+// 4. Generate QRIS lewat Direct API Fintar.id
+app.post("/api/payment/generate-qris", async (c) => {
+  const apiKey = getFintarApiKey(c.env);
+  if (!apiKey) {
+    return c.json({ error: "FINTAR_API_KEY atau FINTAR_API_KEY_TEST belum diset" }, 500);
+  }
+
+  const body = await c.req.json<{
+    orderId?: string;
+    amount?: number;
+    question?: string;
+    cards?: DrawnCard[];
+  }>();
+
+  const orderId =
+    body.orderId || `TO-${Date.now()}-${Math.random().toString(36).slice(2, 8).toUpperCase()}`;
+  const amount = body.amount ?? 10000;
+  const question = (body.question || "").trim();
+  const cards = body.cards && body.cards.length === 3 ? body.cards : drawRandomCards(3);
+
+  const fintarRes = await fetch("https://api.fintar.id/v1/transactions", {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+      "Idempotency-Key": orderId,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      order_items: [
+        {
+          name: "Tiny Oracle — Ramalan Tarot 3 Kartu",
+          price: amount,
+          quantity: 1,
+        },
+      ],
+      external_id: orderId,
+      payment_methods: ["qris"],
+      customer: {
+        name: "Tamu Tiny Oracle",
+        email: "oracle@sorelabs.com",
+      },
+    }),
+  });
+
+  if (!fintarRes.ok) {
+    const errText = await fintarRes.text();
+    return c.json({ error: "Gagal membuat QRIS Fintar", detail: errText }, 502);
+  }
+
+  const fintarData = (await fintarRes.json()) as {
+    id: string;
+    status: string;
+    payment?: { type: string; qr_string: string };
+    instructions?: { title: string; steps: string[] };
+    expires_at?: string;
+  };
+
+  // Simpan order ke KV (key pakai orderId / external_id)
+  const orderRecord = {
+    orderId,
+    paymentRequestId: fintarData.id,
+    status: "PENDING",
+    amount,
+    question,
+    cards,
+    expiresAt: fintarData.expires_at,
+    createdAt: Date.now(),
+  };
+
+  await c.env.ORACLE_KV.put(`order:${orderId}`, JSON.stringify(orderRecord), {
+    expirationTtl: 60 * 60,
+  });
+
+  return c.json({
+    historyId: orderId,
+    paymentRequestId: fintarData.id,
+    qrString: fintarData.payment?.qr_string ?? "",
+    instructions: fintarData.instructions ?? null,
+    expiresAt: fintarData.expires_at ?? null,
+    amountWithUniqueCode: amount,
+  });
+});
+
+// 5. Webhook Fintar.id (wajib pakai rawBody!)
+app.post("/api/payment/webhook", async (c) => {
+  const rawBody = await c.req.text();
+  const sigHeader = c.req.header("Fintar-Signature-V1");
+
+  const valid = await verifyFintarSignatureV1(
+    rawBody,
+    sigHeader,
+    getFintarWebhookSecret(c.env)
+  );
+  if (!valid) {
+    return c.json({ error: "Invalid signature" }, 401);
+  }
+
+  const event = JSON.parse(rawBody) as {
+    id: string;
+    type: string;
+    data?: {
+      external_id?: string;
+      status?: string;
+      payment_request_id?: string;
+    };
+  };
+
+  // Deduplikasi sederhana pakai event id
+  const eventKey = `evt:${event.id}`;
+  if (await c.env.ORACLE_KV.get(eventKey)) {
+    return c.json({ ok: true, deduplicated: true });
+  }
+  await c.env.ORACLE_KV.put(eventKey, "1", { expirationTtl: 60 * 60 * 24 });
+
+  if (event.type === "payment.paid" && event.data?.external_id) {
+    const key = `order:${event.data.external_id}`;
+    const raw = await c.env.ORACLE_KV.get(key);
+    if (raw) {
+      const order = JSON.parse(raw);
+      order.status = "PAID";
+      order.paidAt = Date.now();
+      await c.env.ORACLE_KV.put(key, JSON.stringify(order), {
+        expirationTtl: 60 * 60 * 24,
+      });
+    }
+  }
+
+  return c.json({ ok: true });
+});
+
+// 6. Cek Status Pembayaran (polling dari frontend)
+app.get("/api/payment/status/:id", async (c) => {
+  const id = c.req.param("id");
+  const key = `order:${id}`;
+  const raw = await c.env.ORACLE_KV.get(key);
+  if (!raw) return c.json({ error: "Transaksi tidak ditemukan" }, 404);
+
+  const order = JSON.parse(raw);
+  if (order.status === "PAID") {
+    return c.json({ status: "PAID" });
+  }
+
+  // Fallback check langsung ke GET /v1/transactions/:id kalau webhook telat
+  const apiKey = getFintarApiKey(c.env);
+  if (order.paymentRequestId && apiKey) {
+    const checkRes = await fetch(
+      `https://api.fintar.id/v1/transactions/${order.paymentRequestId}`,
+      {
+        headers: { Authorization: `Bearer ${apiKey}` },
+      }
+    );
+    if (checkRes.ok) {
+      const trx = (await checkRes.json()) as { status?: string };
+      if (trx.status === "succeeded") {
+        order.status = "PAID";
+        order.paidAt = Date.now();
+        await c.env.ORACLE_KV.put(key, JSON.stringify(order), {
+          expirationTtl: 60 * 60 * 24,
+        });
+        return c.json({ status: "PAID" });
+      }
+    }
+  }
+
+  return c.json({ status: order.status });
+});
+
+// 7. Generate Reading via Gemini API
+app.post("/api/reading/generate", async (c) => {
+  const { cards, question, historyId, orderId } = await c.req.json<{
+    cards?: DrawnCard[];
+    question?: string;
+    historyId?: string;
+    orderId?: string;
+  }>();
+
+  const id = historyId || orderId;
+  if (!id) return c.json({ error: "ID transaksi wajib diisi" }, 400);
+
+  const key = `order:${id}`;
+  const raw = await c.env.ORACLE_KV.get(key);
+  if (!raw) return c.json({ error: "Order tidak ditemukan" }, 404);
+
+  const order = JSON.parse(raw);
+  if (order.status !== "PAID") {
+    return c.json({ error: "Pembayaran belum lunas" }, 402);
+  }
+  if (order.readingHtml) {
+    return c.json({ html: order.readingHtml });
+  }
+
+  const finalCards: DrawnCard[] = cards && cards.length === 3 ? cards : order.cards;
+  const finalQuestion = (
+    question ||
+    order.question ||
+    "Pesan semesta umum untukku saat ini"
+  ).trim();
+  const labels = ["Masa Lalu", "Masa Kini", "Masa Depan"];
+
+  const cardContext = finalCards
+    .map((card, i) => {
+      const pos = card.isReversed ? "Terbalik (Shadow)" : "Tegak (Light)";
+      return `- ${labels[i]}: ${card.name} [${pos}] | Keywords: ${card.keywords.join(", ")} | Makna: ${card.meaningHint.slice(0, 3).join("; ")}`;
+    })
+    .join("\n");
+
+  const prompt = `Kamu adalah pembaca tarot mistis namun tajam dan jujur dari "Tiny Oracle".
+Pertanyaan/niat user: "${finalQuestion}"
+
+3 kartu yang terbuka:
+${cardContext}
+
+Tulis hasil pembacaan dalam Bahasa Indonesia yang hangat, mistis, membumi, dan langsung kena ke situasi nyata.
+Gunakan format HTML bersih TANPA markdown backtick, hanya memakai tag: <h3>, <p>, <strong>, <em>, <hr>.
+Struktur:
+1. <h3>✦ Masa Lalu — [Nama Kartu]</h3> lalu 1 paragraf.
+2. <h3>✦ Masa Kini — [Nama Kartu]</h3> lalu 1 paragraf.
+3. <h3>✦ Masa Depan — [Nama Kartu]</h3> lalu 1 paragraf.
+<hr>
+4. <h3>✦ Pesan & Langkah Nyata</h3> lalu 1 paragraf kesimpulan tajam dan praktis.`;
+
+  const geminiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-lite:generateContent?key=${c.env.GEMINI_API_KEY}`;
+
+  const geminiRes = await fetch(geminiUrl, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      contents: [{ parts: [{ text: prompt }] }],
+      generationConfig: { temperature: 0.8, maxOutputTokens: 900 },
+    }),
+  });
+
+  if (!geminiRes.ok) {
+    const errText = await geminiRes.text();
+    return c.json({ error: "Gagal menghubungi Gemini AI", detail: errText }, 500);
+  }
+
+  const geminiJson = (await geminiRes.json()) as {
+    candidates?: { content?: { parts?: { text?: string }[] } }[];
+  };
+
+  let html =
+    geminiJson.candidates?.[0]?.content?.parts?.[0]?.text?.trim() ||
+    "<p>Energi semesta sedang padat. Silakan coba muat ulang beberapa saat lagi.</p>";
+
+  html = html.replace(/^```html\s*/i, "").replace(/```$/i, "").trim();
+
+  order.readingHtml = html;
+  await c.env.ORACLE_KV.put(key, JSON.stringify(order), {
+    expirationTtl: 60 * 60 * 24,
+  });
+
+  return c.json({ html });
+});
+
+// 8. Owner Bypass (Testing tanpa bayar)
+app.post("/api/payment/admin-verify", async (c) => {
+  const { historyId, pin } = await c.req.json<{ historyId?: string; pin?: string }>();
+  if (!pin || pin !== c.env.OWNER_PIN) {
+    return c.json({ error: "PIN Pemilik salah!" }, 403);
+  }
+  if (!historyId) return c.json({ error: "historyId wajib diisi" }, 400);
+
+  const key = `order:${historyId}`;
+  const raw = await c.env.ORACLE_KV.get(key);
+  if (!raw) return c.json({ error: "Order tidak ditemukan" }, 404);
+
+  const order = JSON.parse(raw);
+  order.status = "PAID";
+  order.paidAt = Date.now();
+  await c.env.ORACLE_KV.put(key, JSON.stringify(order), {
+    expirationTtl: 60 * 60 * 24,
+  });
+
+  return c.json({ ok: true });
+});
+
+export default app;

@@ -9,12 +9,16 @@
     "isolatedModules": true,
     "verbatimModuleSyntax": true,
     "skipLibCheck": true,
-    "types": [],
+    "types": [
+      "@cloudflare/workers-types"
+    ],
     "lib": [
       "ESNext"
     ],
     "jsx": "react-jsx",
-    "jsxImportSource": "hono/jsx"
+    "jsxImportSource": "hono/jsx",
+    "resolveJsonModule": true,
+    "esModuleInterop": true
   },
   "include": [
     "src",
