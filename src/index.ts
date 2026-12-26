@@ -587,4 +587,125 @@ app.post("/api/payment/admin-verify", async (c) => {
   return c.json({ ok: true });
 });
 
+// 9. Cek kesehatan server + env + KV langsung dari browser HP
+// Buka: https://api-oracle.sorelabs.com/owner/health?pin=PIN_OWNER_LU
+app.get("/owner/health", async (c) => {
+  const pin = c.req.query("pin");
+  if (!pin || pin !== c.env.OWNER_PIN) {
+    return c.json({ error: "PIN salah!" }, 403);
+  }
+
+  let kvOk = false;
+  try {
+    await c.env.ORACLE_KV.put("health:ping", String(Date.now()), {
+      expirationTtl: 60,
+    });
+    kvOk = Boolean(await c.env.ORACLE_KV.get("health:ping"));
+  } catch (_) {}
+
+  return c.json({
+    ok: true,
+    kvOk,
+    hasGeminiKey: Boolean(c.env.GEMINI_API_KEY),
+    geminiModel: c.env.GEMINI_MODEL || "gemini-3.1-flash-lite",
+    hasFintarKey: Boolean(getFintarApiKey(c.env)),
+    fintarMode: c.env.FINTAR_API_KEY
+      ? "live"
+      : c.env.FINTAR_API_KEY_TEST
+        ? "test"
+        : "unconfigured",
+  });
+});
+
+// 10. Bypass bayar + langsung tes Gemini + tampil HTML rapi di browser HP
+// Buka: https://api-oracle.sorelabs.com/owner/test?pin=PIN_OWNER_LU&q=pertanyaanmu
+app.get("/owner/test", async (c) => {
+  const pin = c.req.query("pin");
+  if (!pin || pin !== c.env.OWNER_PIN) {
+    return c.json({ error: "PIN salah!" }, 403);
+  }
+
+  const question = (
+    c.req.query("q") || "Tes bacaan pemilik Tiny Oracle"
+  ).trim();
+  const langParam = c.req.query("lang");
+  const country = c.req.header("cf-ipcountry") || "ID";
+  const lang: "id" | "en" =
+    langParam === "en" || langParam === "id"
+      ? langParam
+      : country === "ID"
+        ? "id"
+        : "en";
+
+  const cards = drawRandomCards(3);
+  const gen = await generateTarotReading(c.env, cards, question, lang);
+
+  if (!gen.ok) {
+    return c.html(
+      `<!doctype html><html><body style="font-family:sans-serif;background:#090417;color:#fca5a5;padding:24px;">
+        <h2>❌ Gagal menghubungi Gemini AI</h2>
+        <pre style="white-space:pre-wrap;background:#1e1042;padding:12px;border-radius:8px;">${gen.error}</pre>
+      </body></html>`,
+      502
+    );
+  }
+
+  const orderId = `OWNER-${Date.now()}`;
+  await c.env.ORACLE_KV.put(
+    `order:${orderId}`,
+    JSON.stringify({
+      orderId,
+      status: "PAID",
+      amount: 0,
+      lang,
+      question,
+      cards,
+      teaser: gen.teaser,
+      readingHtml: gen.html,
+      modelUsed: gen.modelUsed,
+      createdAt: Date.now(),
+      paidAt: Date.now(),
+    }),
+    { expirationTtl: 60 * 60 * 24 }
+  );
+
+  // Kalau mau lihat JSON mentahnya, tinggal tambahin &format=json di URL
+  if (c.req.query("format") === "json") {
+    return c.json({
+      ok: true,
+      orderId,
+      modelUsed: gen.modelUsed,
+      cards,
+      teaser: gen.teaser,
+      html: gen.html,
+    });
+  }
+
+  const cardNames = cards
+    .map((x) => `${x.name}${x.isReversed ? " (Terbalik)" : ""}`)
+    .join(" · ");
+
+  return c.html(`<!doctype html>
+  <html lang="${lang}">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Owner Test — Tiny Oracle</title>
+    <style>
+      body{font-family:system-ui,sans-serif;background:#090417;color:#e9d5ff;padding:20px;max-width:680px;margin:auto;line-height:1.6}
+      .badge{display:inline-block;padding:4px 10px;border-radius:999px;background:#14532d;color:#86efac;font-size:12px;font-weight:700}
+      .meta{font-size:12px;color:#c4b5fd;margin:8px 0 16px}
+      .box{background:#0d0722;border:1px solid #4c1d95;border-radius:16px;padding:18px}
+      h3{color:#fde68a;margin-top:16px}
+      hr{border:0;border-top:1px solid #3b0764;margin:16px 0}
+    </style>
+  </head>
+  <body>
+    <span class="badge">✓ OK · ${gen.modelUsed} · ${lang.toUpperCase()}</span>
+    <div class="meta"><b>Order:</b> ${orderId}<br><b>Pertanyaan:</b> ${question}<br><b>Kartu:</b> ${cardNames}</div>
+    <div class="box">${gen.html}</div>
+  </body>
+  </html>`);
+});
+
 export default app;
