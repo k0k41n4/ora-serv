@@ -10,6 +10,9 @@ type Bindings = {
   FINTAR_API_KEY_TEST?: string;
   FINTAR_WEBHOOK_SECRET?: string;
   FINTAR_WEBHOOK_SECRET_TEST?: string;
+  PAYPAL_CLIENT_ID?: string;
+  PAYPAL_CLIENT_SECRET?: string;
+  PAYPAL_MODE?: string; // "sandbox" | "live"
   OWNER_PIN: string;
 };
 
@@ -39,6 +42,13 @@ interface DrawnCard {
 
 const app = new Hono<{ Bindings: Bindings }>();
 
+app.onError((err, c) => {
+  return c.json(
+    { error: "Server error", detail: err?.message || String(err) },
+    500
+  );
+});
+
 // Helper fallback: pakai key live dulu, kalau kosong otomatis pakai key test (sandbox)
 const getFintarApiKey = (env: Bindings) =>
   env.FINTAR_API_KEY || env.FINTAR_API_KEY_TEST || "";
@@ -46,12 +56,39 @@ const getFintarApiKey = (env: Bindings) =>
 const getFintarWebhookSecret = (env: Bindings) =>
   env.FINTAR_WEBHOOK_SECRET || env.FINTAR_WEBHOOK_SECRET_TEST || "";
 
+// Helper PayPal REST API v2
+const getPayPalBaseUrl = (env: Bindings) =>
+  env.PAYPAL_MODE === "live"
+    ? "https://api-m.paypal.com"
+    : "https://api-m.sandbox.paypal.com";
+
+async function getPayPalAccessToken(env: Bindings): Promise<string> {
+  if (!env.PAYPAL_CLIENT_ID || !env.PAYPAL_CLIENT_SECRET) {
+    throw new Error("PAYPAL_CLIENT_ID / PAYPAL_CLIENT_SECRET belum diset");
+  }
+  const auth = btoa(`${env.PAYPAL_CLIENT_ID}:${env.PAYPAL_CLIENT_SECRET}`);
+  const res = await fetch(`${getPayPalBaseUrl(env)}/v1/oauth2/token`, {
+    method: "POST",
+    headers: {
+      Authorization: `Basic ${auth}`,
+      "Content-Type": "application/x-www-form-urlencoded",
+    },
+    body: "grant_type=client_credentials",
+  });
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(`PayPal auth gagal (${res.status}): ${errText}`);
+  }
+  const data = (await res.json()) as { access_token: string };
+  return data.access_token;
+}
+
 app.use(
   "*",
   cors({
     origin: ["https://oracle.sorelabs.com", "http://localhost:4321"],
     allowMethods: ["GET", "POST", "OPTIONS"],
-    allowHeaders: ["Content-Type", "Authorization"],
+    allowHeaders: ["Content-Type", "Authorization", "x-owner-key"],
   })
 );
 
@@ -147,7 +184,11 @@ Struktur:
 4. <h3>✦ Pesan & Langkah Nyata</h3> lalu 1 paragraf kesimpulan tajam dan praktis.`;
 
   const model = env.GEMINI_MODEL || "gemini-3.1-flash-lite";
-  const geminiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
+  const geminiUrl =
+    "https://" +
+    "generativelanguage.googleapis.com/v1beta/models/" +
+    model +
+    ":generateContent";
 
   try {
     const geminiRes = await fetch(geminiUrl, {
@@ -257,6 +298,26 @@ app.get("/", (c) => {
       : c.env.FINTAR_API_KEY_TEST
         ? "test"
         : "unconfigured",
+    paypalMode: c.env.PAYPAL_CLIENT_ID
+      ? c.env.PAYPAL_MODE === "live"
+        ? "live"
+        : "sandbox"
+      : "unconfigured",
+  });
+});
+
+// 1.5 BARU! Endpoint deteksi region & payment method untuk frontend
+app.get("/api/region", (c) => {
+  const country = c.req.header("cf-ipcountry") || "ID";
+  const isID = country === "ID";
+  return c.json({
+    country,
+    lang: isID ? "id" : "en",
+    currency: isID ? "IDR" : "USD",
+    price: isID ? 10000 : 1,
+    paymentMethod: isID ? "qris" : "paypal",
+    paypalClientId: c.env.PAYPAL_CLIENT_ID || null,
+    paypalMode: c.env.PAYPAL_MODE === "live" ? "live" : "sandbox",
   });
 });
 
@@ -269,7 +330,7 @@ app.get("/reading/daily", (c) => {
   return c.json(card);
 });
 
-// 3.5 BARU! Generate-First, Pay-to-Unlock (dipanggil saat animasi afirmasi)
+// 3.5 Generate-First, Pay-to-Unlock (dipanggil saat animasi afirmasi)
 app.post("/api/reading/prepare", async (c) => {
   const body = await c.req.json<{
     question?: string;
@@ -297,7 +358,8 @@ app.post("/api/reading/prepare", async (c) => {
   const orderRecord = {
     orderId,
     status: "LOCKED",
-    amount: 10000,
+    amount: lang === "en" ? 1 : 10000,
+    currency: lang === "en" ? "USD" : "IDR",
     lang,
     question,
     cards,
@@ -321,7 +383,7 @@ app.post("/api/reading/prepare", async (c) => {
   });
 });
 
-// 4. Generate QRIS lewat Direct API Fintar.id
+// 4. Generate QRIS lewat Direct API Fintar.id (Indonesia)
 app.post("/api/payment/generate-qris", async (c) => {
   const apiKey = getFintarApiKey(c.env);
   if (!apiKey) {
@@ -402,8 +464,10 @@ app.post("/api/payment/generate-qris", async (c) => {
     ...(existingOrder || {}),
     orderId,
     paymentRequestId: fintarData.id,
+    paymentMethod: "qris",
     status: "PENDING",
     amount,
+    currency: "IDR",
     question,
     cards,
     expiresAt: fintarData.expires_at,
@@ -422,6 +486,157 @@ app.post("/api/payment/generate-qris", async (c) => {
     expiresAt: fintarData.expires_at ?? null,
     amountWithUniqueCode: amount,
   });
+});
+
+// 4.5 BARU! Create PayPal Order ($1.00 USD — Internasional)
+app.post("/api/payment/paypal/create", async (c) => {
+  const body = await c.req.json<{
+    orderId?: string;
+    historyId?: string;
+    amount?: number;
+    question?: string;
+    cards?: DrawnCard[];
+    lang?: "id" | "en";
+  }>();
+
+  const existingId = body.orderId || body.historyId;
+  const orderId =
+    existingId ||
+    `TO-${Date.now()}-${Math.random().toString(36).slice(2, 8).toUpperCase()}`;
+  const amountUsd = Number(body.amount ?? 1).toFixed(2);
+
+  let existingOrder: Record<string, unknown> | null = null;
+  if (existingId) {
+    const raw = await c.env.ORACLE_KV.get(`order:${existingId}`);
+    if (raw) existingOrder = JSON.parse(raw);
+  }
+
+  const question = (
+    body.question ||
+    (existingOrder?.question as string) ||
+    "General universe message for me right now"
+  ).trim();
+  const cards =
+    body.cards && body.cards.length === 3
+      ? body.cards
+      : (existingOrder?.cards as DrawnCard[]) || drawRandomCards(3);
+  const lang: "id" | "en" =
+    body.lang || (existingOrder?.lang as "id" | "en") || "en";
+
+  const accessToken = await getPayPalAccessToken(c.env);
+  const ppRes = await fetch(`${getPayPalBaseUrl(c.env)}/v2/checkout/orders`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      intent: "CAPTURE",
+      purchase_units: [
+        {
+          reference_id: orderId,
+          description: "Tiny Oracle — 3-Card Tarot Reading",
+          amount: {
+            currency_code: "USD",
+            value: amountUsd,
+          },
+        },
+      ],
+    }),
+  });
+
+  if (!ppRes.ok) {
+    const errText = await ppRes.text();
+    return c.json({ error: "Gagal membuat order PayPal", detail: errText }, 502);
+  }
+
+  const ppData = (await ppRes.json()) as { id: string; status: string };
+
+  const orderRecord = {
+    ...(existingOrder || {}),
+    orderId,
+    paypalOrderId: ppData.id,
+    paymentMethod: "paypal",
+    status: "PENDING",
+    amount: Number(amountUsd),
+    currency: "USD",
+    lang,
+    question,
+    cards,
+    createdAt: (existingOrder?.createdAt as number) || Date.now(),
+  };
+
+  await c.env.ORACLE_KV.put(`order:${orderId}`, JSON.stringify(orderRecord), {
+    expirationTtl: 60 * 60,
+  });
+
+  return c.json({
+    ok: true,
+    historyId: orderId,
+    orderId,
+    paypalOrderId: ppData.id,
+    amount: Number(amountUsd),
+    currency: "USD",
+  });
+});
+
+// 4.6 BARU! Capture PayPal Order -> Ubah status KV jadi PAID
+app.post("/api/payment/paypal/capture", async (c) => {
+  const { historyId, orderId, paypalOrderId } = await c.req.json<{
+    historyId?: string;
+    orderId?: string;
+    paypalOrderId?: string;
+  }>();
+
+  const id = historyId || orderId;
+  if (!id || !paypalOrderId) {
+    return c.json({ error: "orderId dan paypalOrderId wajib diisi" }, 400);
+  }
+
+  const key = `order:${id}`;
+  const raw = await c.env.ORACLE_KV.get(key);
+  if (!raw) return c.json({ error: "Order tidak ditemukan" }, 404);
+
+  const order = JSON.parse(raw);
+  if (order.status === "PAID") {
+    return c.json({ ok: true, status: "PAID", alreadyPaid: true });
+  }
+
+  const accessToken = await getPayPalAccessToken(c.env);
+  const captureRes = await fetch(
+    `${getPayPalBaseUrl(c.env)}/v2/checkout/orders/${paypalOrderId}/capture`,
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        "Content-Type": "application/json",
+      },
+    }
+  );
+
+  if (!captureRes.ok) {
+    const errText = await captureRes.text();
+    return c.json(
+      { error: "Gagal capture pembayaran PayPal", detail: errText },
+      502
+    );
+  }
+
+  const captureData = (await captureRes.json()) as { status?: string };
+  if (captureData.status !== "COMPLETED") {
+    return c.json(
+      { error: "Pembayaran PayPal belum selesai", status: captureData.status },
+      400
+    );
+  }
+
+  order.status = "PAID";
+  order.paidAt = Date.now();
+  await c.env.ORACLE_KV.put(key, JSON.stringify(order), {
+    expirationTtl: 60 * 60 * 24,
+  });
+
+  return c.json({ ok: true, status: "PAID" });
 });
 
 // 5. Webhook Fintar.id (wajib pakai rawBody!)
@@ -588,7 +803,6 @@ app.post("/api/payment/admin-verify", async (c) => {
 });
 
 // 9. Cek kesehatan server + env + KV langsung dari browser HP
-// Buka: https://api-oracle.sorelabs.com/owner/health?pin=PIN_OWNER_LU
 app.get("/owner/health", async (c) => {
   const pin = c.req.query("pin");
   if (!pin || pin !== c.env.OWNER_PIN) {
@@ -614,11 +828,12 @@ app.get("/owner/health", async (c) => {
       : c.env.FINTAR_API_KEY_TEST
         ? "test"
         : "unconfigured",
+    hasPayPalKey: Boolean(c.env.PAYPAL_CLIENT_ID && c.env.PAYPAL_CLIENT_SECRET),
+    paypalMode: c.env.PAYPAL_MODE === "live" ? "live" : "sandbox",
   });
 });
 
 // 10. Bypass bayar + langsung tes Gemini + tampil HTML rapi di browser HP
-// Buka: https://api-oracle.sorelabs.com/owner/test?pin=PIN_OWNER_LU&q=pertanyaanmu
 app.get("/owner/test", async (c) => {
   const pin = c.req.query("pin");
   if (!pin || pin !== c.env.OWNER_PIN) {
@@ -669,7 +884,6 @@ app.get("/owner/test", async (c) => {
     { expirationTtl: 60 * 60 * 24 }
   );
 
-  // Kalau mau lihat JSON mentahnya, tinggal tambahin &format=json di URL
   if (c.req.query("format") === "json") {
     return c.json({
       ok: true,
