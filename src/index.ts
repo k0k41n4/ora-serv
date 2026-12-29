@@ -42,6 +42,22 @@ interface DrawnCard {
 
 const app = new Hono<{ Bindings: Bindings }>();
 
+// Helper cek akses Owner (via header atau query param)
+function isOwner(c: {
+  req: {
+    header: (k: string) => string | undefined;
+    query: (k: string) => string | undefined;
+  };
+  env: Bindings;
+}): boolean {
+  const provided =
+    c.req.header("x-owner-pin") ||
+    c.req.header("x-owner-key") ||
+    c.req.query("owner_pin") ||
+    c.req.query("pin");
+  return Boolean(provided && c.env.OWNER_PIN && provided === c.env.OWNER_PIN);
+}
+
 app.onError((err, c) => {
   return c.json(
     { error: "Server error", detail: err?.message || String(err) },
@@ -86,9 +102,13 @@ async function getPayPalAccessToken(env: Bindings): Promise<string> {
 app.use(
   "*",
   cors({
-    origin: ["https://oracle.sorelabs.com", "http://localhost:4321"],
+    origin: [
+      "https://oracle.sorelabs.com",
+      "https://wanbe.sorelabs.com",
+      "http://localhost:4321",
+    ],
     allowMethods: ["GET", "POST", "OPTIONS"],
-    allowHeaders: ["Content-Type", "Authorization", "x-owner-key"],
+    allowHeaders: ["Content-Type", "Authorization", "x-owner-key", "x-owner-pin"],
   })
 );
 
@@ -306,7 +326,7 @@ app.get("/", (c) => {
   });
 });
 
-// 1.5 BARU! Endpoint deteksi region & payment method untuk frontend
+// 1.5 Endpoint deteksi region & payment method untuk frontend
 app.get("/api/region", (c) => {
   const country = c.req.header("cf-ipcountry") || "ID";
   const isID = country === "ID";
@@ -488,7 +508,7 @@ app.post("/api/payment/generate-qris", async (c) => {
   });
 });
 
-// 4.5 BARU! Create PayPal Order ($1.00 USD — Internasional)
+// 4.5 Create PayPal Order ($1.00 USD — Internasional)
 app.post("/api/payment/paypal/create", async (c) => {
   const body = await c.req.json<{
     orderId?: string;
@@ -580,7 +600,7 @@ app.post("/api/payment/paypal/create", async (c) => {
   });
 });
 
-// 4.6 BARU! Capture PayPal Order -> Ubah status KV jadi PAID
+// 4.6 Capture PayPal Order -> Ubah status KV jadi PAID
 app.post("/api/payment/paypal/capture", async (c) => {
   const { historyId, orderId, paypalOrderId } = await c.req.json<{
     historyId?: string;
@@ -739,7 +759,7 @@ app.post("/api/reading/generate", async (c) => {
   if (!raw) return c.json({ error: "Order tidak ditemukan" }, 404);
 
   const order = JSON.parse(raw);
-  if (order.status !== "PAID") {
+  if (order.status !== "PAID" && !isOwner(c)) {
     return c.json({ error: "Pembayaran belum lunas" }, 402);
   }
 
@@ -804,8 +824,7 @@ app.post("/api/payment/admin-verify", async (c) => {
 
 // 9. Cek kesehatan server + env + KV langsung dari browser HP
 app.get("/owner/health", async (c) => {
-  const pin = c.req.query("pin");
-  if (!pin || pin !== c.env.OWNER_PIN) {
+  if (!isOwner(c)) {
     return c.json({ error: "PIN salah!" }, 403);
   }
 
@@ -835,8 +854,7 @@ app.get("/owner/health", async (c) => {
 
 // 10. Bypass bayar + langsung tes Gemini + tampil HTML rapi di browser HP
 app.get("/owner/test", async (c) => {
-  const pin = c.req.query("pin");
-  if (!pin || pin !== c.env.OWNER_PIN) {
+  if (!isOwner(c)) {
     return c.json({ error: "PIN salah!" }, 403);
   }
 
